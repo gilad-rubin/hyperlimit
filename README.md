@@ -258,6 +258,38 @@ lane's reserve counts as load on the shared limit, and a lane's `max_wait`
 (the parent's by default) covers both waits — the reserve, then the shared
 permit — as one deadline.
 
+### Background lanes
+
+Work nobody waits on should give way to a person who does. Name its lane in
+`background`, and let the live callers draw from the limiter itself, which
+they may use whole:
+
+```python
+quota = AdaptiveLimiter(initial=16, floor=3, cap=64)
+batch = PartitionedLimiter(quota, {"batch": 0.75}, background=["batch"]).lane("batch")
+
+live_client = httpx.AsyncClient(transport=LimitedTransport(limiter=quota))
+batch_client = httpx.AsyncClient(transport=LimitedTransport(limiter=batch))
+```
+
+- **Admission:** a freed permit goes to a waiting live caller first, however
+  long the background has been waiting. While live callers keep the whole
+  limit busy, the background waits.
+- **Throttle:** the one limit is cut as always, but only the background
+  pauses, whichever side drew the throttle. Live callers pause too when a
+  call they sent after that is throttled (a second cut: shedding was not
+  enough), or when the background had no call in flight to shed.
+- **After a cut:** background calls already in flight can exceed the
+  background's new share. Live callers are still admitted into the part that
+  share leaves them, so for a moment the calls in flight can exceed the new
+  limit; the background waits until it is back inside its share.
+- **Growth:** a paused background queue is not demand, so a few live
+  successes do not raise the limit on its account.
+
+`snapshot()["lanes"][name]["paused"]` says which lanes are paused. Choose
+`floor` so that the background's share of it, `round(share * floor)`, stays
+below `floor`: that is what leaves live callers a permit at every width.
+
 ## Alternatives
 
 See [docs/alternatives.md](docs/alternatives.md) for a comparison with other asyncio adaptive concurrency and rate-limiting libraries (aioadaptive, aioresilience, Inspect AI's AdaptiveConcurrency, aiolimiter, etc.). Useful if evaluating replacements or ideas to learn from.

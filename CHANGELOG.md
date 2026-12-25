@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Background lanes:** `PartitionedLimiter(limiter, shares, background=[...])` names the lanes whose work
+  nobody waits on. Callers of the limiter itself and every other lane take a freed permit ahead of them, a
+  throttle pauses them alone while they have calls in flight to shed, and calls they have in flight at a cut
+  no longer take the part their share leaves the others. Lanes not named behave as before. Each lane's
+  snapshot gains `paused`.
 - **`hyperlimit.httpx2`** (extra `hyperlimit[httpx2]`): `LimitedTransport` for httpx2 clients, which
   anthropic 1.x requires (`AsyncAnthropic(http_client=httpx.AsyncClient(...))` raises TypeError). Same lane
   semantics, `hold`, `max_wait`, `governing_limiter`; the shared logic moved to a private module.

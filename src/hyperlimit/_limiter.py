@@ -19,6 +19,12 @@ of the limit. A quiet lane that succeeds one call at a time has not shown
 the limit is too low, so it stays where it is instead of creeping to `cap`
 and firing the next burst into a storm.
 
+Not every caller is equal: a `PartitionedLimiter` lane named in `background`
+yields to the rest, the foreground. A foreground caller takes a freed permit
+first, and a throttle pauses only the background while it still has calls to
+shed; the foreground pauses once it is throttled with the background already
+paused. See `hyperlimit._partition`.
+
 A wait can be bounded: past `max_wait` seconds `acquire` raises
 `AdmissionTimeout` and holds nothing, so a caller inside a request budget (a
 gateway's 240 s, a client's 480 s) can fail with a clear reason instead of
@@ -28,6 +34,7 @@ outliving the request it serves.
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import time
 from typing import Any, Awaitable, Callable
@@ -169,7 +176,13 @@ class AdaptiveLimiter:
         self._active = 0
         self._waiting = 0
         self._successes = 0
-        self._cooldown_until: float | None = None
+        self._cooldown_until = -math.inf
+        self._foreground_cooldown_until = -math.inf
+        self._foreground_waiting = 0
+        self._foreground_admitted = False
+        self._background_active = 0
+        self._background_waiting = 0
+        self._background_reserves: list[Callable[[], int]] = []
         self._cond: asyncio.Condition | None = None
         self._wakers: set[asyncio.Task[None]] = set()
 
@@ -212,17 +225,28 @@ class AdaptiveLimiter:
                 cond.notify_all()
 
     async def record_throttle(self, *, retry_after: float | None = None) -> None:
+        await self._throttle(retry_after, background=False)
+
+    async def _throttle(self, retry_after: float | None, *, background: bool) -> None:
         cond = self._condition()
         async with cond:
             now = self._clock()
-            if self._cooldown_until is not None and now < self._cooldown_until:
+            window_open = now < self._cooldown_until
+            same_storm = (
+                background or now < self._foreground_cooldown_until or not self._foreground_admitted
+            )
+            if window_open and same_storm:
                 self._report_throttle(retry_after, window=None)
                 return
             window = self._cooldown_seconds
             if retry_after is not None and 0 < retry_after <= self._max_retry_after:
                 window = retry_after
             window += window * self._jitter * self._rng()
-            self._cooldown_until = now + window
+            can_shed = self._pause_on_throttle and (background or self._background_active > 0)
+            if window_open or not can_shed:
+                self._foreground_cooldown_until = now + window
+            self._cooldown_until = max(self._cooldown_until, now + window)
+            self._foreground_admitted = False
             self._successes = 0
             self._set_limit(
                 max(self._floor, int(self._limit * self._decrease_factor)),
@@ -252,6 +276,7 @@ class AdaptiveLimiter:
 
     @property
     def paused(self) -> bool:
+        """Whether nobody is admitted. Background lanes can also be paused alone."""
         return self._admissions_paused()
 
     def snapshot(self) -> dict[str, int | bool]:
@@ -270,29 +295,48 @@ class AdaptiveLimiter:
         wait = self._max_wait if max_wait is None else max_wait
         return None if wait is None else started + wait
 
-    async def _take_permit(self, deadline: float | None) -> bool:
+    async def _take_permit(self, deadline: float | None, *, background: bool = False) -> bool:
         cond = self._condition()
         async with cond:
             admitted = await _wait_until(
                 cond,
-                self._has_room,
+                self._has_background_room if background else self._has_room,
                 deadline=deadline,
                 clock=self._clock,
                 sleep=self._sleep,
-                on_wait=self._note_waiting,
+                on_wait=(
+                    self._note_background_waiting if background else self._note_foreground_waiting
+                ),
             )
             if admitted:
                 self._active += 1
+                if background:
+                    self._background_active += 1
+                else:
+                    self._foreground_admitted = True
             return admitted
 
-    async def _return_permit(self) -> None:
+    async def _return_permit(self, *, background: bool = False) -> None:
         cond = self._condition()
         async with cond:
             self._active -= 1
+            if background:
+                self._background_active -= 1
             cond.notify_all()
 
     def _note_waiting(self, delta: int) -> None:
         self._waiting += delta
+
+    def _note_background_waiting(self, delta: int) -> None:
+        self._note_waiting(delta)
+        self._background_waiting += delta
+
+    def _note_foreground_waiting(self, delta: int) -> None:
+        """Runs with the condition held; the last one gone, background callers look again."""
+        self._note_waiting(delta)
+        self._foreground_waiting += delta
+        if self._foreground_waiting == 0:
+            self._condition().notify_all()
 
     def _report_admission(
         self, admitted: bool, *, started: float, queued: int, lane: str | None
@@ -323,17 +367,31 @@ class AdaptiveLimiter:
         return self._cond
 
     def _has_room(self) -> bool:
-        return self._active < self._limit and not self._admissions_paused()
+        overrun = max(0, self._background_active - self._background_reserve())
+        return self._active - overrun < self._limit and not self._admissions_paused()
+
+    def _has_background_room(self) -> bool:
+        return (
+            self._active < self._limit
+            and self._background_active < self._background_reserve()
+            and self._foreground_waiting == 0
+            and not self._background_paused()
+        )
+
+    def _background_reserve(self) -> int:
+        return sum(reserve() for reserve in self._background_reserves)
 
     def _under_load(self) -> bool:
-        return self._active + self._waiting >= self._growth_threshold * self._limit
+        waiting = self._waiting
+        if self._background_waiting and self._background_paused():
+            waiting -= self._background_waiting
+        return self._active + waiting >= self._growth_threshold * self._limit
 
     def _admissions_paused(self) -> bool:
-        return (
-            self._pause_on_throttle
-            and self._cooldown_until is not None
-            and self._clock() < self._cooldown_until
-        )
+        return self._pause_on_throttle and self._clock() < self._foreground_cooldown_until
+
+    def _background_paused(self) -> bool:
+        return self._pause_on_throttle and self._clock() < self._cooldown_until
 
     def _spawn_waker(self, delay: float) -> None:
         task = asyncio.get_running_loop().create_task(
