@@ -9,13 +9,20 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Callable
 
 import httpx
 import pytest
 
-from hyperlimit import AdaptiveLimiter, AdmissionTimeout, PartitionedLimiter
+from hyperlimit import (
+    AdaptiveLimiter,
+    AdmissionTimeout,
+    PartitionedLimiter,
+    Throttled,
+    observe_limits,
+)
 from hyperlimit.httpx import (
     BoundedLimiter,
     Limiter,
@@ -145,6 +152,75 @@ def test_success_below_400_and_silence_on_client_and_server_errors() -> None:
     assert limiter.active == 0
 
 
+def _broken_hook(*change: object) -> None:
+    raise RuntimeError("hook bug")
+
+
+class BrokenVerdicts(RecordingLimiter):
+    async def record_success(self) -> None:
+        raise RuntimeError("limiter bug")
+
+    async def record_throttle(self, *, retry_after: float | None = None) -> None:
+        raise RuntimeError("limiter bug")
+
+
+@pytest.mark.parametrize("hold", ["headers", "body"])
+@pytest.mark.parametrize("status", [200, 429])
+@pytest.mark.parametrize(
+    "make_limiter",
+    [
+        lambda: AdaptiveLimiter(successes_per_increase=1, growth_threshold=0, on_change=_broken_hook),
+        BrokenVerdicts,
+    ],
+)
+def test_a_response_survives_a_failure_to_record_its_verdict(
+    make_limiter: Callable[[], Any], status: int, hold: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    limiter = make_limiter()
+    transport = LimitedTransport(
+        limiter=limiter,
+        transport=httpx.MockTransport(lambda request: httpx.Response(status, text="paid for")),
+        hold=hold,
+    )
+
+    async def main() -> httpx.Response:
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await client.get("http://test/")
+
+    response = asyncio.run(main())
+    assert (response.status_code, response.text) == (status, "paid for")
+    assert limiter.active == 0
+    assert " bug" in caplog.text
+
+
+@pytest.mark.parametrize("hold", ["headers", "body"])
+def test_a_request_cancelled_while_its_verdict_is_recorded_closes_the_response(hold: str) -> None:
+    class SlowVerdicts(RecordingLimiter):
+        async def record_success(self) -> None:
+            await asyncio.Event().wait()
+
+    limiter = SlowVerdicts()
+    body = GatedStream([b"a"])
+    transport = LimitedTransport(
+        limiter=limiter,
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=body)),
+        hold=hold,
+    )
+
+    async def main() -> None:
+        attempt = asyncio.create_task(
+            transport.handle_async_request(httpx.Request("GET", "http://test/"))
+        )
+        await drain()
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+
+    asyncio.run(main())
+    assert body.closed
+    assert limiter.active == 0
+
+
 # ── retry_after_from ────────────────────────────────────────────────────
 
 
@@ -157,11 +233,74 @@ def test_retry_after_from_seconds() -> None:
     assert retry_after_from(httpx.Headers({"retry-after": "3"})) == 3.0
 
 
-def test_retry_after_from_http_date_and_garbage_yield_none() -> None:
-    assert retry_after_from(httpx.Headers({"retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"})) is None
-    assert retry_after_from(httpx.Headers({"retry-after-ms": "soon"})) is None
+HTTP_DATES = [
+    "%a, %d %b %Y %H:%M:%S GMT",
+    "%A, %d-%b-%y %H:%M:%S GMT",
+    "%a %b %d %H:%M:%S %Y",
+    "%a, %d %b %Y %H:%M:%S -0000",
+]
+
+
+def _http_date(seconds_ahead: float, form: str = HTTP_DATES[0]) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds_ahead)).strftime(form)
+
+
+@pytest.mark.parametrize("form", HTTP_DATES)
+def test_retry_after_from_an_http_date_is_the_seconds_until_it(form: str) -> None:
+    asked = retry_after_from(httpx.Headers({"retry-after": _http_date(120, form)}))
+    assert asked == pytest.approx(119, abs=2)  # the header drops the fraction of a second
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _http_date(-120),
+        "Wed, 21 Oct 2015 07:28:00 GMT",
+        "Wed, 99 Oct 2099 07:28:00 GMT",
+        "Wed, 21 Oct 99999999999999999999 07:28:00 GMT",
+        "soon",
+        "nan",
+        "",
+    ],
+)
+def test_retry_after_from_a_past_date_or_garbage_is_none(value: str) -> None:
+    assert retry_after_from(httpx.Headers({"retry-after": value})) is None
+
+
+def test_retry_after_from_nothing_is_none() -> None:
     assert retry_after_from(None) is None
     assert retry_after_from(httpx.Headers()) is None
+    assert retry_after_from(httpx.Headers({"retry-after-ms": "soon"})) is None
+
+
+@pytest.mark.parametrize("unreadable", ["soon", "nan", "inf"])
+def test_an_unreadable_ms_header_does_not_hide_the_seconds(unreadable: str) -> None:
+    headers = httpx.Headers({"retry-after-ms": unreadable, "retry-after": "120"})
+    assert retry_after_from(headers) == 120.0
+
+
+@pytest.mark.parametrize(
+    ("header", "window"),
+    [
+        (_http_date(3600), 600.0),
+        (_http_date(-120), 30.0),
+        ("soon", 30.0),
+    ],
+)
+def test_a_429_pauses_for_the_date_within_the_limiters_bounds(header: str, window: float) -> None:
+    limiter = AdaptiveLimiter(cooldown_seconds=30.0, max_retry_after=600.0)
+    events: list[Any] = []
+
+    async def main() -> None:
+        client = limited_client(
+            limiter, lambda request: httpx.Response(429, headers={"retry-after": header})
+        )
+        with observe_limits(events.append):
+            async with client:
+                await client.get("http://test/")
+
+    asyncio.run(main())
+    assert [event.window for event in events if isinstance(event, Throttled)] == [window]
 
 
 # ── governing_limiter ───────────────────────────────────────────────────

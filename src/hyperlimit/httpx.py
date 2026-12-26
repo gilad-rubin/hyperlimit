@@ -13,8 +13,6 @@ takes `hyperlimit.httpx2.LimitedTransport` instead: the same class on the other 
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx
 
 from hyperlimit._admission import (

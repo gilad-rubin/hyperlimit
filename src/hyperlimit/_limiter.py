@@ -9,9 +9,10 @@ storm, a gateway timeout), so the limiter never guesses.
 A throttle opens a cooldown window that does three things at once: absorbs
 further throttles from the same burst into the one cut, pauses NEW
 admissions until it ends (permits already held keep running), and — when the
-caller passes a sane server `retry_after` — lasts exactly as long as the
-server asked. Waiters parked by the pause are woken by a timer task, so the
-`sleep` used for it is injectable alongside `clock` for deterministic tests.
+caller passes the server's `retry_after` — lasts as long as the server asked,
+up to `max_retry_after`. Waiters parked by the pause are woken by a timer
+task, so the `sleep` used for it is injectable alongside `clock` for
+deterministic tests.
 
 Growth needs evidence: a success counts toward the next increase only while
 demand (permits held plus callers waiting) fills at least `growth_threshold`
@@ -34,6 +35,7 @@ outliving the request it serves.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import random
 import time
@@ -48,6 +50,8 @@ from hyperlimit._observe import (
     _active_observer,
     _deliver,
 )
+
+log = logging.getLogger(__name__)
 
 OnChange = Callable[[int, int, str], None]
 Clock = Callable[[], float]
@@ -102,12 +106,14 @@ class AdaptiveLimiter:
     - multiplicative decrease: a recorded throttle multiplies the limit by
       `decrease_factor` (never below `floor`), then a cooldown window
       absorbs the rest of the same burst — one storm means one cut, not a
-      freefall. The window is `retry_after` when the caller passes a sane
-      value (0 < retry_after <= `max_retry_after`), else `cooldown_seconds`,
-      optionally stretched by up to `jitter` of itself so parallel lanes or
-      processes don't resume in lockstep.
+      freefall. The window is the server's `retry_after` when the caller
+      passes one, at most `max_retry_after` (a longer ask is cut to it and
+      logged), else `cooldown_seconds`, optionally stretched by up to
+      `jitter` of itself so parallel lanes or processes don't resume in
+      lockstep.
     - pause on throttle: while the window is open, `acquire` admits nothing
-      new (`pause_on_throttle=False` restores halve-only behavior).
+      new (`pause_on_throttle=False` restores halve-only behavior). A longer
+      `retry_after` from the same burst extends the pause.
     - bounded wait: `max_wait` (seconds, None = unbounded) caps how long
       `acquire` waits before raising `AdmissionTimeout`; `acquire(max_wait=)`
       overrides it per call.
@@ -127,7 +133,7 @@ class AdaptiveLimiter:
         successes_per_increase: int = 10,
         decrease_factor: float = 0.5,
         cooldown_seconds: float = 30.0,
-        max_retry_after: float = 60.0,
+        max_retry_after: float = 600.0,
         pause_on_throttle: bool = True,
         growth: str = "fixed",
         growth_threshold: float = 0.5,
@@ -235,13 +241,13 @@ class AdaptiveLimiter:
             same_storm = (
                 background or now < self._foreground_cooldown_until or not self._foreground_admitted
             )
+            asked = self._server_wait(retry_after)
             if window_open and same_storm:
+                if asked is not None and self._pause_on_throttle:
+                    self._extend_pause(now, self._jittered(asked))
                 self._report_throttle(retry_after, window=None)
                 return
-            window = self._cooldown_seconds
-            if retry_after is not None and 0 < retry_after <= self._max_retry_after:
-                window = retry_after
-            window += window * self._jitter * self._rng()
+            window = self._jittered(self._cooldown_seconds if asked is None else asked)
             can_shed = self._pause_on_throttle and (background or self._background_active > 0)
             if window_open or not can_shed:
                 self._foreground_cooldown_until = now + window
@@ -393,6 +399,28 @@ class AdaptiveLimiter:
     def _background_paused(self) -> bool:
         return self._pause_on_throttle and self._clock() < self._cooldown_until
 
+    def _server_wait(self, retry_after: float | None) -> float | None:
+        if retry_after is None or not (0 < retry_after < math.inf):
+            return None
+        if retry_after > self._max_retry_after:
+            log.warning(
+                "server asked to wait %gs; waiting max_retry_after=%gs",
+                retry_after,
+                self._max_retry_after,
+            )
+        return min(retry_after, self._max_retry_after)
+
+    def _jittered(self, window: float) -> float:
+        return window + window * self._jitter * self._rng()
+
+    def _extend_pause(self, now: float, window: float) -> None:
+        before = (self._cooldown_until, self._foreground_cooldown_until)
+        self._cooldown_until = max(self._cooldown_until, now + window)
+        if self._admissions_paused():
+            self._foreground_cooldown_until = max(self._foreground_cooldown_until, now + window)
+        if (self._cooldown_until, self._foreground_cooldown_until) != before:
+            self._spawn_waker(window)
+
     def _spawn_waker(self, delay: float) -> None:
         task = asyncio.get_running_loop().create_task(
             _notify_after(self._condition(), delay, self._sleep)
@@ -406,7 +434,7 @@ class AdaptiveLimiter:
             return
         self._limit = new
         if self._on_change is not None:
-            self._on_change(old, new, reason)
+            _deliver(self._on_change, old, new, reason)
         observer = _active_observer()
         if observer is not None:
             _deliver(observer, LimitChanged(self._name, old, new, reason))

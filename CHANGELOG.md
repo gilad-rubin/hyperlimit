@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Fixed — a failing hook costs no response.** An `on_change` that raises is logged and ignored, like an
+  `observe_limits` callback. Before, it turned a finished 200 into an exception, and raised during a throttle it
+  left the paused queue asleep for good. `LimitedTransport` also returns the response when a custom limiter's
+  `record_success` / `record_throttle` raises (logged), and closes it when the request is cancelled there.
+- **Fixed — the pause lasts as long as the server asked.** A `retry_after` above `max_retry_after` was dropped
+  for the 30 s `cooldown_seconds`; it now waits `max_retry_after` and logs a warning. The default maximum goes
+  from 60 s to 600 s, so `Retry-After: 120` waits 120 s. A longer ask that arrives inside an open window extends
+  the pause without a second cut. `LimitedTransport` also reads `Retry-After` given as an HTTP-date, and no longer
+  drops a valid `retry-after` because `retry-after-ms` beside it is unreadable.
+- **Fixed — `TokenBudget` admits in arrival order.** Small requests that kept arriving could hold a large one
+  back forever. A refund from `adjust` now wakes the waiting request at once. A budget belongs to one event loop.
+- MIT license; CI runs lint and tests on Python 3.11 and 3.13; the README installs from git.
 - **Background lanes:** `PartitionedLimiter(limiter, shares, background=[...])` names the lanes whose work
   nobody waits on. Callers of the limiter itself and every other lane take a freed permit ahead of them, a
   throttle pauses them alone while they have calls in flight to shed, and calls they have in flight at a cut

@@ -161,3 +161,46 @@ def test_a_failing_observer_never_changes_admission(caplog: pytest.LogCaptureFix
         asyncio.run(main())
     assert limiter.active == 0
     assert "observer raised" in caplog.text
+
+
+def _broken_hook(*change: object) -> None:
+    raise RuntimeError("hook bug")
+
+
+def test_a_failing_on_change_still_raises_the_limit_and_wakes_the_queue(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    events: list[object] = []
+    limiter = AdaptiveLimiter(initial=1, cap=2, successes_per_increase=1, on_change=_broken_hook)
+
+    async def main() -> None:
+        with observe_limits(events.append):
+            await limiter.acquire()
+            waiter = asyncio.create_task(limiter.acquire())
+            await drain()
+            await limiter.record_success()
+            await drain()
+            assert waiter.done()
+
+    asyncio.run(main())
+    assert LimitChanged(limiter=None, old=1, new=2, reason="additive-increase") in events
+    assert "hook bug" in caplog.text
+
+
+def test_a_failing_on_change_still_ends_the_pause_a_throttle_opened() -> None:
+    fake = FakeTime()
+    limiter = AdaptiveLimiter(
+        initial=4, cap=8, clock=fake.clock, sleep=fake.sleep, on_change=_broken_hook
+    )
+
+    async def main() -> None:
+        await limiter.record_throttle(retry_after=5.0)
+        waiter = asyncio.create_task(limiter.acquire())
+        await drain()
+        assert not waiter.done()
+        fake.advance(5.0)
+        await drain()
+        assert waiter.done()
+
+    asyncio.run(main())
+    assert limiter.limit == 2
