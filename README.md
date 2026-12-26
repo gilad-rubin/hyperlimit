@@ -30,7 +30,8 @@ async def work(item):
 - The permit (`async with`) and the verdict (`record_success` /
   `record_throttle`) are deliberately separate: the caller decides what
   counts as a throttle signal.
-- `on_change(old, new, reason)` hook for logging limit moves.
+- `on_change(old, new, reason)` hook for logging limit moves; one that raises
+  is logged and ignored.
 - Injectable `clock`, `sleep`, and `rng` for deterministic tests.
 
 ## Install
@@ -60,9 +61,11 @@ A throttle opens a **cooldown window** that does three things at once:
 - **pauses new admissions** until it ends — queued waiters stop firing into
   the storm; permits already held keep running (`pause_on_throttle=False`
   restores halve-only behavior);
-- lasts exactly as long as the server asked when the caller passes a sane
-  `retry_after` (`0 < value <= max_retry_after`, default 60 s); insane
-  values fall back to `cooldown_seconds`.
+- lasts as long as the server asked when the caller passes its
+  `retry_after`, up to `max_retry_after` (default 600 s): a longer ask waits
+  the maximum and logs a warning. Without one, or with a value that names no
+  wait (zero, negative, not finite), it lasts `cooldown_seconds`. A longer
+  `retry_after` from the same burst extends the pause without a second cut.
 
 `jitter=0.1` stretches each window by up to 10 % (via the injectable `rng`)
 so parallel lanes or processes don't resume in lockstep.
@@ -166,8 +169,11 @@ async def call(request):
     budget.adjust(estimate - response.usage.total_tokens)  # reconcile
 ```
 
-A request bigger than a full bucket is admitted when the bucket is full and
-leaves a debt, which honestly delays followers instead of deadlocking.
+Requests are admitted in the order they asked, so a stream of small ones cannot
+keep a large one waiting. A request bigger than a full bucket is admitted when
+the bucket is full and leaves a debt, which honestly delays followers instead
+of deadlocking. A refund from `adjust` counts at once. Create one budget per
+event loop.
 
 ## RequestPacer
 
@@ -213,7 +219,8 @@ Every 429 records a throttle with the parsed `Retry-After` (`retry-after-ms`
 wins over `retry-after`; HTTP-dates are ignored), every `<400` response
 records a success, and anything else — a rejected request, a 5xx, a
 transport failure — teaches the limiter nothing: a bad request is not
-evidence about capacity. Any object with the permit and verdict methods
+evidence about capacity. If recording a verdict fails, the error is logged and
+the response still reaches you. Any object with the permit and verdict methods
 works as the `limiter` — an `AdaptiveLimiter`, a `PartitionedLimiter` lane,
 or your own wrapper (`hyperlimit.httpx.Limiter` is the protocol).
 

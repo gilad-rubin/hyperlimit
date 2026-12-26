@@ -6,9 +6,12 @@ Neither HTTP package is imported here, so `hyperlimit.httpx` and
 
 from __future__ import annotations
 
+import logging
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol, cast, runtime_checkable
+
+log = logging.getLogger(__name__)
 
 _HOLDS = ("headers", "body")
 
@@ -83,13 +86,11 @@ class Admission:
         await self._take_permit()
         try:
             response = await send()
-            if response.status_code == 429:
-                await self.limiter.record_throttle(retry_after=retry_after_from(response.headers))
-            elif response.status_code < 400:
-                await self.limiter.record_success()
-            # Anything else — a rejected schema, a 5xx — teaches the limiter
-            # nothing: a bad request is not evidence about capacity. A
-            # transport-level failure raises out of here for the same reason.
+            try:
+                await self._record_verdict(response)
+            except BaseException:
+                await response.aclose()
+                raise
         except BaseException:
             await self._return_permit(*sys.exc_info())
             raise
@@ -99,6 +100,19 @@ class Admission:
             return response
         wrap_stream(response)
         return response
+
+    async def _record_verdict(self, response: Any) -> None:
+        """Teach the limiter; a limiter that fails to learn never costs the caller the response."""
+        try:
+            if response.status_code == 429:
+                await self.limiter.record_throttle(retry_after=retry_after_from(response.headers))
+            elif response.status_code < 400:
+                await self.limiter.record_success()
+            # Anything else — a rejected schema, a 5xx — teaches the limiter
+            # nothing: a bad request is not evidence about capacity. A
+            # transport-level failure never reaches here for the same reason.
+        except Exception:
+            log.exception("recording the verdict on a %s failed; ignoring", response.status_code)
 
 
 def release_on_close(base: type) -> type:

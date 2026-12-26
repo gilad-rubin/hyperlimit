@@ -7,8 +7,8 @@ to its own trace. Events are emitted in the task that caused them: an
 admission in the task that waited, a limit move in the task that recorded the
 verdict. Nothing is built when no observer is installed.
 
-An observer that raises is logged and ignored: telemetry never changes what
-the limiter admits.
+An observer that raises is logged and ignored, and so is a limiter's
+`on_change`: telemetry never changes what the limiter admits.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -102,7 +103,8 @@ class Throttled:
         limiter: The limiter's `name=`, if it was given one.
         retry_after: What the caller passed (the server's ask), if anything.
         window: Seconds of cooldown this throttle opened; None when it fell
-            inside an open window and was absorbed into the earlier cut.
+            inside an open window and was absorbed into the earlier cut (a
+            longer `retry_after` still extends that window's pause).
         limit: The limit after the verdict.
     """
 
@@ -136,8 +138,8 @@ def _active_observer() -> LimitObserver | None:
     return _observer.get()
 
 
-def _deliver(observer: LimitObserver, event: LimitEvent) -> None:
+def _deliver(observer: Callable[..., None], *report: Any) -> None:
     try:
-        observer(event)
+        observer(*report)
     except Exception:
         log.warning("hyperlimit observer raised; ignoring", exc_info=True)
