@@ -12,19 +12,70 @@ Born from a production incident: a fixed per-batch limit of 3 multiplied into
 and the "safe" manual fallback left throughput on the table. The right limit
 moves with the provider's load — so probe for it.
 
+This demo runs as is, with no API key and no network: `FakeProvider` serves 4
+calls at once and answers 429 to the rest. The limiter is never told that
+number. [Install](#install) hyperlimit, save this as `demo.py`, and run
+`python demo.py`:
+
 ```python
+import asyncio
+
 from hyperlimit import AdaptiveLimiter
 
-limiter = AdaptiveLimiter(initial=3, floor=2, cap=12, successes_per_increase=8)
 
-async def work(item):
-    async with limiter:           # holds one permit
-        outcome = await process(item)
-    if outcome.throttled:
-        await limiter.record_throttle(retry_after=outcome.retry_after)
-    else:
-        await limiter.record_success()    # +1 after N of these (up to cap)
+class FakeProvider:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.active = 0
+
+    async def call(self):
+        if self.active >= self.capacity:
+            return 429
+        self.active += 1
+        await asyncio.sleep(0.01)
+        self.active -= 1
+        return 200
+
+
+def show(old, new, reason):
+    print(f"limit {old} -> {new} ({reason})")
+
+
+async def main():
+    provider = FakeProvider(capacity=4)
+    limiter = AdaptiveLimiter(
+        initial=2, floor=1, cap=12, successes_per_increase=10, on_change=show
+    )
+
+    async def work():
+        while True:
+            async with limiter:  # holds one permit
+                status = await provider.call()
+            if status == 200:
+                await limiter.record_success()  # +1 permit after 10 of these
+                return status
+            await limiter.record_throttle(retry_after=0.1)  # halve, then pause 0.1 s
+
+    results = await asyncio.gather(*(work() for _ in range(48)))
+    print(f"{results.count(200)} of {len(results)} calls succeeded")
+
+
+asyncio.run(main())
 ```
+
+```text
+limit 2 -> 3 (additive-increase)
+limit 3 -> 4 (additive-increase)
+limit 4 -> 5 (additive-increase)
+limit 5 -> 2 (multiplicative-decrease)
+limit 2 -> 3 (additive-increase)
+48 of 48 calls succeeded
+```
+
+The limit climbs until a fifth concurrent call draws a 429. It then halves,
+waits out the `retry_after`, and starts climbing again. The throttled call
+retries, so none are lost. With a real provider, replace `provider.call()` with
+your request and pass the server's `Retry-After` in seconds.
 
 - Zero dependencies, asyncio-native.
 - The permit (`async with`) and the verdict (`record_success` /
@@ -106,7 +157,9 @@ except AdmissionTimeout as busy:
 Past `max_wait` seconds — the limit full, or admissions paused by a
 throttle — `acquire` raises `AdmissionTimeout` (a `TimeoutError` carrying
 `waited`, `queued`, `limit`, `limiter` and `lane`) and holds nothing.
-`acquire(max_wait=...)` overrides the default per call; `None` waits forever.
+`acquire(max_wait=...)` overrides the limiter's `max_wait` for one call. A
+limiter built without `max_wait` waits forever; `None` per call keeps the
+limiter's own setting.
 
 Behind `LimitedTransport`, `max_wait=` on the transport bounds one client's
 waits and overrides the limiter's default. Clients sharing one limiter —
@@ -119,7 +172,7 @@ chat = httpx.AsyncClient(transport=LimitedTransport(limiter=lane, max_wait=30.0)
 batch = httpx.AsyncClient(transport=LimitedTransport(limiter=lane))  # waits its turn
 ```
 
-The transport needs a limiter with `acquire(max_wait=)` and `release()` —
+With `max_wait=`, the transport needs a limiter with `acquire(max_wait=)` and `release()` —
 `AdaptiveLimiter` or a lane (the `hyperlimit.httpx.BoundedLimiter`
 protocol); a limiter without them is refused at construction. The bound is
 per HTTP attempt, and an SDK may retry it: the OpenAI Python SDK retries
@@ -361,12 +414,8 @@ batch_client = httpx.AsyncClient(transport=LimitedTransport(limiter=batch))
   successes do not raise the limit on its account.
 
 `snapshot()["lanes"][name]["paused"]` says which lanes are paused. Choose
-`floor` so that the background's share of it, `round(share * floor)`, stays
-below `floor`: that is what leaves live callers a permit at every width.
-
-## Alternatives
-
-See [docs/alternatives.md](docs/alternatives.md) for a comparison with other asyncio adaptive concurrency and rate-limiting libraries (aioadaptive, aioresilience, Inspect AI's AdaptiveConcurrency, aiolimiter, etc.). Useful if evaluating replacements or ideas to learn from.
+`floor` so that the background's share of it, `max(1, round(share * floor))`,
+stays below `floor`: that is what leaves live callers a permit at every width.
 
 ## License
 
