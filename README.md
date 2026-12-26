@@ -157,7 +157,9 @@ except AdmissionTimeout as busy:
 Past `max_wait` seconds — the limit full, or admissions paused by a
 throttle — `acquire` raises `AdmissionTimeout` (a `TimeoutError` carrying
 `waited`, `queued`, `limit`, `limiter` and `lane`) and holds nothing.
-`acquire(max_wait=...)` overrides the default per call; `None` waits forever.
+`acquire(max_wait=...)` overrides the limiter's `max_wait` for one call. A
+limiter built without `max_wait` waits forever; `None` per call keeps the
+limiter's own setting.
 
 Behind `LimitedTransport`, `max_wait=` on the transport bounds one client's
 waits and overrides the limiter's default. Clients sharing one limiter —
@@ -170,7 +172,7 @@ chat = httpx.AsyncClient(transport=LimitedTransport(limiter=lane, max_wait=30.0)
 batch = httpx.AsyncClient(transport=LimitedTransport(limiter=lane))  # waits its turn
 ```
 
-The transport needs a limiter with `acquire(max_wait=)` and `release()` —
+With `max_wait=`, the transport needs a limiter with `acquire(max_wait=)` and `release()` —
 `AdaptiveLimiter` or a lane (the `hyperlimit.httpx.BoundedLimiter`
 protocol); a limiter without them is refused at construction. The bound is
 per HTTP attempt, and an SDK may retry it: the OpenAI Python SDK retries
@@ -412,8 +414,8 @@ batch_client = httpx.AsyncClient(transport=LimitedTransport(limiter=batch))
   successes do not raise the limit on its account.
 
 `snapshot()["lanes"][name]["paused"]` says which lanes are paused. Choose
-`floor` so that the background's share of it, `round(share * floor)`, stays
-below `floor`: that is what leaves live callers a permit at every width.
+`floor` so that the background's share of it, `max(1, round(share * floor))`,
+stays below `floor`: that is what leaves live callers a permit at every width.
 
 ## License
 
