@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
+
+import pytest
 
 from hyperlimit import AdaptiveLimiter
 
@@ -39,18 +43,55 @@ def test_sane_retry_after_sets_the_cooldown_window() -> None:
     assert limiter.limit == 2
 
 
-def test_insane_retry_after_falls_back_to_fixed_cooldown() -> None:
+async def _resumes_after(fake: FakeTime, limiter: AdaptiveLimiter, seconds: float) -> None:
+    waiter = asyncio.create_task(limiter.acquire())
+    await drain()
+    fake.advance(seconds - 1)
+    await drain()
+    assert not waiter.done()
+    fake.advance(1)
+    await drain()
+    assert waiter.done()
+
+
+@pytest.mark.parametrize("asked", [31.0, 61.0, 120.0, 600.0])
+def test_admissions_resume_no_earlier_than_the_server_asked(asked: float) -> None:
     fake = FakeTime()
-    limiter = _limiter(fake, max_retry_after=60.0)
+    limiter = _limiter(fake)
 
     async def main() -> None:
-        await limiter.record_throttle(retry_after=3600.0)  # ignored: > max
-        fake.advance(31)
-        await limiter.record_throttle(retry_after=-2.0)  # ignored: not positive
-        await drain()
+        await limiter.record_throttle(retry_after=asked)
+        await _resumes_after(fake, limiter, asked)
 
     asyncio.run(main())
-    assert limiter.limit == 2  # both cuts landed on the fixed 30s window
+
+
+def test_an_ask_above_max_retry_after_pauses_for_the_maximum_and_says_so(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = FakeTime()
+    limiter = _limiter(fake, max_retry_after=90.0)
+
+    async def main() -> None:
+        await limiter.record_throttle(retry_after=3600.0)
+        await _resumes_after(fake, limiter, 90.0)
+
+    with caplog.at_level(logging.WARNING, logger="hyperlimit._limiter"):
+        asyncio.run(main())
+    assert "3600" in caplog.text
+    assert "max_retry_after" in caplog.text
+
+
+@pytest.mark.parametrize("asked", [None, 0.0, -2.0, math.nan, math.inf])
+def test_an_ask_that_names_no_wait_falls_back_to_the_fixed_cooldown(asked: float | None) -> None:
+    fake = FakeTime()
+    limiter = _limiter(fake)
+
+    async def main() -> None:
+        await limiter.record_throttle(retry_after=asked)
+        await _resumes_after(fake, limiter, 30.0)
+
+    asyncio.run(main())
 
 
 def test_retry_after_within_window_is_absorbed() -> None:
@@ -65,6 +106,37 @@ def test_retry_after_within_window_is_absorbed() -> None:
 
     asyncio.run(main())
     assert limiter.limit == 4
+
+
+def test_a_longer_ask_inside_the_window_extends_the_pause_without_a_second_cut() -> None:
+    fake = FakeTime()
+    limiter = _limiter(fake)
+
+    async def main() -> None:
+        await limiter.record_throttle(retry_after=5.0)  # 8 -> 4
+        fake.advance(1)
+        await limiter.record_throttle(retry_after=20.0)
+        await limiter.record_throttle(retry_after=2.0)
+        await limiter.record_throttle()
+        assert limiter.limit == 4
+        await _resumes_after(fake, limiter, 20.0)
+
+    asyncio.run(main())
+
+
+def test_without_a_pause_later_asks_do_not_postpone_the_next_cut() -> None:
+    fake = FakeTime()
+    limiter = _limiter(fake, pause_on_throttle=False)
+
+    async def main() -> None:
+        await limiter.record_throttle(retry_after=10.0)  # 8 -> 4
+        fake.advance(9)
+        await limiter.record_throttle(retry_after=10.0)
+        fake.advance(1)
+        await limiter.record_throttle(retry_after=10.0)
+
+    asyncio.run(main())
+    assert limiter.limit == 2
 
 
 ########## lane-wide pause on throttle ##########

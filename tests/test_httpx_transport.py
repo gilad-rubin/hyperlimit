@@ -145,6 +145,75 @@ def test_success_below_400_and_silence_on_client_and_server_errors() -> None:
     assert limiter.active == 0
 
 
+def _broken_hook(*change: object) -> None:
+    raise RuntimeError("hook bug")
+
+
+class BrokenVerdicts(RecordingLimiter):
+    async def record_success(self) -> None:
+        raise RuntimeError("limiter bug")
+
+    async def record_throttle(self, *, retry_after: float | None = None) -> None:
+        raise RuntimeError("limiter bug")
+
+
+@pytest.mark.parametrize("hold", ["headers", "body"])
+@pytest.mark.parametrize("status", [200, 429])
+@pytest.mark.parametrize(
+    "make_limiter",
+    [
+        lambda: AdaptiveLimiter(successes_per_increase=1, growth_threshold=0, on_change=_broken_hook),
+        BrokenVerdicts,
+    ],
+)
+def test_a_response_survives_a_failure_to_record_its_verdict(
+    make_limiter: Callable[[], Any], status: int, hold: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    limiter = make_limiter()
+    transport = LimitedTransport(
+        limiter=limiter,
+        transport=httpx.MockTransport(lambda request: httpx.Response(status, text="paid for")),
+        hold=hold,
+    )
+
+    async def main() -> httpx.Response:
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await client.get("http://test/")
+
+    response = asyncio.run(main())
+    assert (response.status_code, response.text) == (status, "paid for")
+    assert limiter.active == 0
+    assert " bug" in caplog.text
+
+
+@pytest.mark.parametrize("hold", ["headers", "body"])
+def test_a_request_cancelled_while_its_verdict_is_recorded_closes_the_response(hold: str) -> None:
+    class SlowVerdicts(RecordingLimiter):
+        async def record_success(self) -> None:
+            await asyncio.Event().wait()
+
+    limiter = SlowVerdicts()
+    body = GatedStream([b"a"])
+    transport = LimitedTransport(
+        limiter=limiter,
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=body)),
+        hold=hold,
+    )
+
+    async def main() -> None:
+        attempt = asyncio.create_task(
+            transport.handle_async_request(httpx.Request("GET", "http://test/"))
+        )
+        await drain()
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+
+    asyncio.run(main())
+    assert body.closed
+    assert limiter.active == 0
+
+
 # ── retry_after_from ────────────────────────────────────────────────────
 
 

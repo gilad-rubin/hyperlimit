@@ -98,3 +98,81 @@ def test_adjust_reconciles_estimate_with_actual_usage() -> None:
 def test_rejects_a_nonpositive_rate() -> None:
     with pytest.raises(ValueError):
         TokenBudget(0)
+
+
+@pytest.mark.parametrize(("tokens", "wait"), [(3000, 30), (6000, 60), (9000, 60)])
+def test_small_arrivals_never_overtake_a_large_request_that_asked_first(
+    tokens: float, wait: int
+) -> None:
+    fake = FakeTime()
+    budget = TokenBudget(6000, clock=fake.clock, sleep=fake.sleep)  # 100 tokens/s
+    admitted: list[str] = []
+
+    async def spender(name: str, tokens: float) -> None:
+        await budget.spend(tokens)
+        admitted.append(name)
+
+    async def small_stream() -> None:
+        while True:
+            await spender("small", 100)
+
+    async def main() -> None:
+        await budget.spend(6000)  # bucket empty
+        large = asyncio.create_task(spender("large", tokens))
+        await drain()
+        streams = [asyncio.create_task(small_stream()) for _ in range(2)]
+        for _ in range(wait - 1):
+            fake.advance(1.0)
+            await drain()
+        assert admitted == []
+        fake.advance(1.0)
+        await drain()
+        assert admitted == ["large"]
+        fake.advance(1.0 + max(0, tokens - 6000) / 100)
+        await drain()
+        assert admitted == ["large", "small"]  # and the small ones go on after it
+        await large
+        for stream in streams:
+            stream.cancel()
+
+    asyncio.run(main())
+
+
+def test_a_refund_admits_the_waiting_request_at_once() -> None:
+    fake = FakeTime()
+    budget = TokenBudget(6000, clock=fake.clock, sleep=fake.sleep)
+
+    async def main() -> None:
+        await budget.spend(6000)
+        waiting = asyncio.create_task(budget.spend(3000))
+        await drain()
+        budget.adjust(2000)
+        await drain()
+        assert not waiting.done()  # still 1000 short
+        budget.adjust(1000)
+        await drain()
+        assert waiting.done()
+
+    asyncio.run(main())
+    assert budget.available == 0
+
+
+def test_a_cancelled_wait_leaves_the_queue_to_the_next_request() -> None:
+    fake = FakeTime()
+    budget = TokenBudget(6000, clock=fake.clock, sleep=fake.sleep)
+
+    async def main() -> None:
+        await budget.spend(6000)
+        large = asyncio.create_task(budget.spend(6000))
+        await drain()
+        small = asyncio.create_task(budget.spend(100))
+        await drain()
+        large.cancel()
+        await drain()
+        fake.advance(1.0)
+        await drain()
+        assert large.cancelled()
+        assert small.done()
+
+    asyncio.run(main())
+    assert budget.available == 0

@@ -156,6 +156,26 @@ def test_a_live_throttle_sheds_the_background_in_flight_before_it_pauses_live_ca
     _run(scenario)
 
 
+def test_a_longer_ask_inside_the_window_holds_the_background_and_not_the_live_callers() -> None:
+    fake = FakeTime()
+    live, batch = _quota(fake)
+
+    async def scenario(callers: Callers) -> None:
+        await batch.record_throttle(retry_after=5.0)
+        await batch.record_throttle(retry_after=20.0)
+        assert live.limit == 8
+        callers.start(batch, "batch0")
+        callers.start(live, "live0")
+        fake.advance(19.0)
+        await drain()
+        assert callers.admitted == ["live0"]
+        fake.advance(1.0)
+        await drain()
+        assert callers.admitted == ["live0", "batch0"]
+
+    _run(scenario)
+
+
 def test_with_no_background_call_in_flight_a_live_throttle_pauses_live_callers() -> None:
     fake = FakeTime()
     live, _ = _quota(fake)
