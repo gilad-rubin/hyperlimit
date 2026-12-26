@@ -166,6 +166,7 @@ def test_a_longer_ask_inside_the_window_holds_the_background_and_not_the_live_ca
         assert live.limit == 8
         callers.start(batch, "batch0")
         callers.start(live, "live0")
+        await drain()
         fake.advance(19.0)
         await drain()
         assert callers.admitted == ["live0"]
