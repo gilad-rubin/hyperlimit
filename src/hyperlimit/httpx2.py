@@ -61,6 +61,24 @@ class LimitedTransport(Admission, httpx2.AsyncBaseTransport):
     out of the request. Clients sharing one limiter can wait differently —
     a live chat client gives up while a background client waits its turn —
     without splitting the quota. It needs a `BoundedLimiter`.
+
+    `transport` is the inner transport that opens the connections, by default
+    a bare `httpx2.AsyncHTTPTransport()`. Set TLS (client certificates through an
+    `SSLContext`), `proxy`, `http1` / `http2` and `limits` on it: the outer
+    client does not forward its `verify`, `cert`, `http1` / `http2`, `limits`
+    or `trust_env`, and ignores environment proxies. `headers` and `timeout`
+    stay on the client:
+
+        inner = httpx2.AsyncHTTPTransport(verify=ctx, proxy=proxy_url, http2=True, limits=limits)
+        client = httpx2.AsyncClient(
+            transport=LimitedTransport(limiter=limiter, transport=inner), headers=headers, timeout=30.0
+        )
+
+    An explicit `proxy=` or a matching `mounts=` entry on the client routes
+    requests through a separate transport, AROUND this one: no permit, no
+    verdict. `governing_limiter` checks only the default transport, so it does
+    not notice. Keep the proxy on the inner transport and wrap each mounted
+    transport in its own `LimitedTransport`.
     """
 
     def __init__(

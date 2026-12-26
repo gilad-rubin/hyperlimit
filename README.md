@@ -228,7 +228,56 @@ retrying them there.
 `governing_limiter(client)` answers "which limiter admits this client's
 attempts?" by best-effort introspection through wrapper chains (caching
 proxy → SDK client → httpx client → transport), so "was the limiter
-actually wired?" stays checkable.
+actually wired?" stays checkable. It does not check `proxy=` or `mounts=` routes.
+
+### TLS, proxies, HTTP/2 and pool limits
+
+Configure the connection on the **inner** transport. Once a client gets
+`transport=LimitedTransport(...)`, httpx and httpx2 do not forward the
+client's own `verify`, `cert`, `http1` / `http2`, `limits` or `trust_env` to
+it, and they stop reading proxies from the environment (`HTTPS_PROXY`,
+`NO_PROXY`, ...). Nothing warns you: `LimitedTransport` without
+`transport=` wraps a default `AsyncHTTPTransport()`.
+
+```python
+import ssl
+
+ctx = ssl.create_default_context(cafile="ca.pem")
+ctx.load_cert_chain("client.pem", "client.key")  # only for mutual TLS
+
+inner = httpx.AsyncHTTPTransport(
+    verify=ctx,
+    proxy="http://proxy.internal:8080",
+    http2=True,  # needs httpx[http2]
+    limits=httpx.Limits(max_connections=50),
+)
+client = httpx.AsyncClient(
+    transport=LimitedTransport(limiter=limiter, transport=inner),
+    headers={"x-app": "demo"},  # headers and timeout stay on the client
+    timeout=30.0,
+)
+```
+
+**A client-level `proxy=` or `mounts=` can bypass the limiter.** httpx sends
+every request that matches one through a separate transport, so it takes no
+permit and its 429s are never recorded. `governing_limiter(client)` cannot
+see this: it checks only the client's default transport and still returns
+the limiter. Put the proxy on the inner transport as above, and wrap each
+mounted route yourself:
+
+```python
+client = httpx.AsyncClient(
+    transport=LimitedTransport(limiter=limiter, transport=inner),
+    mounts={
+        "https://eu.example.com": LimitedTransport(
+            limiter=limiter, transport=httpx.AsyncHTTPTransport(verify=ctx)
+        ),
+    },
+)
+```
+
+For an httpx2 client the pattern is the same, with `httpx2` in place of
+`httpx` and `hyperlimit.httpx2.LimitedTransport`.
 
 ## PartitionedLimiter
 
