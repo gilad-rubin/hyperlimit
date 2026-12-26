@@ -33,6 +33,24 @@ async def work(item):
 - `on_change(old, new, reason)` hook for logging limit moves.
 - Injectable `clock`, `sleep`, and `rng` for deterministic tests.
 
+## Install
+
+hyperlimit is not on PyPI; install it from this repository (Python 3.11 or newer):
+
+```bash
+uv add git+https://github.com/gilad-rubin/hyperlimit.git
+# or
+pip install git+https://github.com/gilad-rubin/hyperlimit.git
+```
+
+The HTTP transports are optional extras, `httpx` and `httpx2`:
+
+```bash
+uv add "hyperlimit[httpx] @ git+https://github.com/gilad-rubin/hyperlimit.git"
+# or
+pip install "hyperlimit[httpx] @ git+https://github.com/gilad-rubin/hyperlimit.git"
+```
+
 ## Throttle response
 
 A throttle opens a **cooldown window** that does three things at once:
@@ -176,8 +194,8 @@ rate contracts deterministic in tests.
 For HTTP workloads the right place to hold a permit is the transport: SDK
 clients retry internally, so gating the outer call holds one permit across
 every attempt and backoff sleep — and the intermediate 429s, the ones that
-carry `Retry-After`, never reach the limiter. `hyperlimit.httpx` (optional
-extra: `pip install "hyperlimit[httpx]"`; the core stays zero-dependency)
+carry `Retry-After`, never reach the limiter. `hyperlimit.httpx` (the
+optional extra `hyperlimit[httpx]`, see [Install](#install); the core stays zero-dependency)
 admits one permit per HTTP attempt and reads verdicts off the wire:
 
 ```python
@@ -342,3 +360,7 @@ below `floor`: that is what leaves live callers a permit at every width.
 ## Alternatives
 
 See [docs/alternatives.md](docs/alternatives.md) for a comparison with other asyncio adaptive concurrency and rate-limiting libraries (aioadaptive, aioresilience, Inspect AI's AdaptiveConcurrency, aiolimiter, etc.). Useful if evaluating replacements or ideas to learn from.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

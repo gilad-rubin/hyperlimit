@@ -13,8 +13,6 @@ require an httpx2 client (anthropic 1.x); `hyperlimit.httpx` serves the SDKs on 
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx2
 
 from hyperlimit._admission import (
