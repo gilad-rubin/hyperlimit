@@ -216,7 +216,7 @@ response = await client.post("https://api.example.com/v1/things", json=payload)
 ```
 
 Every 429 records a throttle with the parsed `Retry-After` (`retry-after-ms`
-wins over `retry-after`; HTTP-dates are ignored), every `<400` response
+wins over `retry-after`, which may be seconds or an HTTP-date), every `<400` response
 records a success, and anything else — a rejected request, a 5xx, a
 transport failure — teaches the limiter nothing: a bad request is not
 evidence about capacity. If recording a verdict fails, the error is logged and

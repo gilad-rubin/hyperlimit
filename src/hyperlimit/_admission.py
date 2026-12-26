@@ -7,8 +7,11 @@ Neither HTTP package is imported here, so `hyperlimit.httpx` and
 from __future__ import annotations
 
 import logging
+import math
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol, cast, runtime_checkable
 
 log = logging.getLogger(__name__)
@@ -143,19 +146,37 @@ def release_on_close(base: type) -> type:
 def retry_after_from(headers: Any) -> float | None:
     """How long the server asked us to wait, if it said.
 
-    `retry-after-ms` (milliseconds) wins over `retry-after` (seconds).
-    HTTP-date forms and garbage yield None.
+    `retry-after-ms` (milliseconds) wins over `retry-after` (seconds, or an
+    HTTP-date read against this machine's clock). A past date and garbage
+    yield None.
     """
     if headers is None:
         return None
+    milliseconds = _finite(headers.get("retry-after-ms"))
+    if milliseconds is not None:
+        return milliseconds / 1000.0
+    asked = headers.get("retry-after")
+    seconds = _finite(asked)
+    return _seconds_until(asked) if seconds is None else seconds
+
+
+def _finite(value: Any) -> float | None:
     try:
-        if headers.get("retry-after-ms"):
-            return float(headers["retry-after-ms"]) / 1000.0
-        if headers.get("retry-after"):
-            return float(headers["retry-after"])  # HTTP-date forms fall through
+        number = float(value)
     except (TypeError, ValueError):
         return None
-    return None
+    return number if math.isfinite(number) else None
+
+
+def _seconds_until(http_date: Any) -> float | None:
+    try:
+        date = parsedate_to_datetime(http_date)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    seconds = (date - datetime.now(timezone.utc)).total_seconds()
+    return seconds if seconds > 0 else None
 
 
 def governing_limiter(client: Any, *, max_depth: int = 4) -> Limiter | None:
