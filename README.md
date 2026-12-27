@@ -15,7 +15,7 @@ moves with the provider's load — so probe for it.
 This demo runs as is, with no API key and no network: `FakeProvider` serves 4
 calls at once and answers 429 to the rest. The limiter is never told that
 number. [Install](#install) hyperlimit, save this as `demo.py`, and run
-`python demo.py`:
+`uv run python demo.py`, or `python demo.py` if you used `pip`:
 
 ```python
 import asyncio
@@ -87,11 +87,17 @@ your request and pass the server's `Retry-After` in seconds.
 
 ## Install
 
-hyperlimit is not on PyPI; install it from this repository (Python 3.11 or newer):
+hyperlimit is not on PyPI; install it from this repository (Python 3.11 or newer).
+Start a project with `uv` (in a project you already have, run only `uv add`):
 
 ```bash
+uv init --python 3.13 hyperlimit-demo && cd hyperlimit-demo
 uv add git+https://github.com/gilad-rubin/hyperlimit.git
-# or
+```
+
+Or use `pip`, in a virtual environment:
+
+```bash
 pip install git+https://github.com/gilad-rubin/hyperlimit.git
 ```
 
@@ -102,6 +108,11 @@ uv add "hyperlimit[httpx] @ git+https://github.com/gilad-rubin/hyperlimit.git"
 # or
 pip install "hyperlimit[httpx] @ git+https://github.com/gilad-rubin/hyperlimit.git"
 ```
+
+## Next
+
+- To limit real HTTP calls, go to [HTTP admission (httpx)](#http-admission-httpx); to tune the limiter, read on from [Throttle response](#throttle-response).
+- The core API is listed in [`src/hyperlimit/__init__.py`](https://github.com/gilad-rubin/hyperlimit/blob/main/src/hyperlimit/__init__.py); the HTTP transports are in `hyperlimit.httpx` and `hyperlimit.httpx2`.
 
 ## Throttle response
 
